@@ -15,7 +15,13 @@ from tqdm import tqdm
 
 from results_manager import ResultsManager
 from conversation_runner import run_conversation, ConversationResult
-from api_client import get_completion, APIError, register_model_providers
+from api_client import (
+    get_completion,
+    APIError,
+    register_model_providers,
+    get_registered_model_providers,
+    consume_observed_provider_stats,
+)
 from scoring import score_run, FINAL_JUDGEMENT_RUBRIC_KEYS, canonical_metric_key, is_allowed_metric, IGNORE_METRICS
 
 
@@ -957,11 +963,52 @@ def main():
 
     _migrate_run_meta(results_manager, args.run_id)
 
-    # load judges and persist their descriptors (no secrets) into run meta
+    # load judges and persist model/provider descriptors (no secrets) into run meta
     env_config["JUDGES"] = _load_judges_from_env(args.judge_models)
     run_meta = results_manager.data.setdefault(args.run_id, {}).setdefault("__meta__", {})
+    run_meta["evaluated_model"] = {
+        "model": args.evaluated_model,
+        "base_url": env_config["EVALUATED_MODEL_BASE_URL"],
+    }
+    run_meta["user_model"] = {
+        "model": args.user_model,
+        "base_url": env_config["USER_AGENT_BASE_URL"],
+    }
     run_meta["judges"] = [{"model": j["model"], "base_url": j["base_url"]} for j in env_config["JUDGES"]]
+    run_meta["provider_locks"] = get_registered_model_providers()
+    run_meta.setdefault("observed_providers", {})
     results_manager._atomic_write()
+
+    def _flush_provider_provenance() -> None:
+        delta = consume_observed_provider_stats()
+        if not delta:
+            return
+        with results_manager.lock:
+            meta = results_manager.data.setdefault(args.run_id, {}).setdefault("__meta__", {})
+            observed = meta.setdefault("observed_providers", {})
+            for model_id, stats in delta.items():
+                cur = observed.setdefault(
+                    model_id,
+                    {
+                        "call_count": 0,
+                        "providers": {},
+                        "system_fingerprints": [],
+                        "base_urls": [],
+                    },
+                )
+                cur["call_count"] = int(cur.get("call_count", 0)) + int(stats["call_count"])
+                cur_provs = cur.setdefault("providers", {})
+                for pname, pcnt in stats["providers"].items():
+                    cur_provs[pname] = int(cur_provs.get(pname, 0)) + int(pcnt)
+                cur_fps = cur.setdefault("system_fingerprints", [])
+                for fp in stats["system_fingerprints"]:
+                    if fp not in cur_fps:
+                        cur_fps.append(fp)
+                cur_urls = cur.setdefault("base_urls", [])
+                for burl in stats["base_urls"]:
+                    if burl not in cur_urls:
+                        cur_urls.append(burl)
+            results_manager._atomic_write()
 
 
 
@@ -994,11 +1041,13 @@ def main():
                           desc="Generation"):
                 pass
         logging.info("Generation complete.")
+        _flush_provider_provenance()
     else:
         logging.info("No generation tasks required (all completed).")
 
     # ── judging phase ────────────────────────────────────────────────────────
     if args.skip_judging:
+        _flush_provider_provenance()
         logging.info("Skipping judging because --skip-judging was supplied.")
         return
     
@@ -1032,6 +1081,7 @@ def main():
                       desc="Judging"):
             pass
     logging.info("Judging complete.")
+    _flush_provider_provenance()
 
     # ── aggregation (prefer instance-level when available) ────────────────────────
     instances_sum = Counter()        # total incidences per metric
@@ -1126,9 +1176,11 @@ def main():
             for _ in tqdm(as_completed(futs), total=len(final_tasks), desc="Final Judging"):
                 pass
         logging.info("Final judging complete.")
+        _flush_provider_provenance()
 
     logging.info("--- Scoring Phase ---")
     df_scores = score_run(results_manager, args.run_id)
+    _flush_provider_provenance()
     #logging.info("Scoring complete. Summary:\n%s", df_scores.to_string(index=False))
 
     if not instances_sum:

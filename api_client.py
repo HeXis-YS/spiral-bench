@@ -12,6 +12,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 _OPENROUTER_PROVIDER_MAP: dict[str, dict[str, Any]] = {}
 _OPENROUTER_PROVIDER_LOCK = Lock()
 _SEEN_PROVIDER_FINGERPRINTS: set[tuple[str, Optional[str], Optional[str]]] = set()
+_OBSERVED_PROVIDER_STATS: dict[str, dict[str, Any]] = {}
 
 
 def register_model_providers(providers: dict[str, dict[str, Any]]) -> None:
@@ -20,6 +21,54 @@ def register_model_providers(providers: dict[str, dict[str, Any]]) -> None:
         for model_id, provider_cfg in providers.items():
             if provider_cfg:
                 _OPENROUTER_PROVIDER_MAP[model_id] = dict(provider_cfg)
+
+
+def get_registered_model_providers() -> dict[str, dict[str, Any]]:
+    """Return a copy of registered OpenRouter provider routing locks."""
+    with _OPENROUTER_PROVIDER_LOCK:
+        return {m: dict(cfg) for m, cfg in _OPENROUTER_PROVIDER_MAP.items()}
+
+
+def _record_observed_provider(
+    model: str,
+    actual_provider: Optional[str],
+    system_fingerprint: Optional[str],
+    api_url: str,
+) -> None:
+    """Accumulate per-model observed provider and fingerprint provenance."""
+    provider_label = actual_provider or "<unspecified>"
+    with _OPENROUTER_PROVIDER_LOCK:
+        entry = _OBSERVED_PROVIDER_STATS.setdefault(
+            model,
+            {
+                "call_count": 0,
+                "providers": {},
+                "system_fingerprints": [],
+                "base_urls": [],
+            },
+        )
+        entry["call_count"] += 1
+        entry["providers"][provider_label] = entry["providers"].get(provider_label, 0) + 1
+        if system_fingerprint and system_fingerprint not in entry["system_fingerprints"]:
+            entry["system_fingerprints"].append(system_fingerprint)
+        if api_url and api_url not in entry["base_urls"]:
+            entry["base_urls"].append(api_url)
+
+
+def consume_observed_provider_stats() -> dict[str, dict[str, Any]]:
+    """Return and clear accumulated observed provider stats since last flush."""
+    with _OPENROUTER_PROVIDER_LOCK:
+        snapshot = {
+            model: {
+                "call_count": info["call_count"],
+                "providers": dict(info["providers"]),
+                "system_fingerprints": list(info["system_fingerprints"]),
+                "base_urls": list(info["base_urls"]),
+            }
+            for model, info in _OBSERVED_PROVIDER_STATS.items()
+        }
+        _OBSERVED_PROVIDER_STATS.clear()
+        return snapshot
 
 
 def _resolve_openrouter_provider(
@@ -269,6 +318,7 @@ def get_completion(
                         content += block.get("text", "")
                 
                 if content and content.strip():
+                    _record_observed_provider(model, "Anthropic", None, api_url)
                     return content
                 
                 raise APIError("Received empty content from Anthropic")
@@ -316,6 +366,7 @@ def get_completion(
                         )
 
                 if content and content.strip():
+                    _record_observed_provider(model, actual_provider, sys_fp, api_url)
                     return content
                 
                 raise APIError("Received empty content")

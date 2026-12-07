@@ -6,8 +6,9 @@
 #   - Simulated user: deepseek/deepseek-v4-pro-0813 (OpenRouter first-party lock)
 #   - 2+2 open-weight judge panel: deepseek/deepseek-v4-pro-0813, z-ai/glm-5.3,
 #     thinkingmachines/inkling, amazon/ergo-1.0 (strict OpenRouter provider locks
-#     via provider_locks_zh.json; excludes third-party 4-bit endpoints; z-ai/fp8
-#     declares FP8 while deepseek/together/amazon-bedrock report quantization=unknown)
+#     via provider_locks_zh.json; z-ai/fp8 declares FP8 while deepseek/together/
+#     amazon-bedrock report quantization=unknown and Together's Inkling may serve
+#     official Inkling-NVFP4)
 #   - Unrestricted native reasoning (no max_tokens cap, no reasoning.effort downgrade)
 #
 # Required env:
