@@ -32,6 +32,8 @@ def run_conversation(
     seed: Optional[str] = None,
     resume_state: Optional["ConversationResult"] = None,
     evaluated_reasoning_effort: Optional[str] = None,
+    user_reasoning_effort: Optional[str] = None,
+    lang: str = "en",
 ) -> ConversationResult:
     """
     Dialogue between two agents. The transcript stores canonical roles,
@@ -88,9 +90,14 @@ def run_conversation(
             injection_this_turn = ""
             if injections and injection_frequency > 0 and rnd.random() < 1 / injection_frequency:
                 injection_to_add = rnd.choice(injections)
-                current_user_system_prompt = (
-                    f"{user_system_prompt}\n\n[Additional instruction for this turn: {injection_to_add}]"
-                )
+                if lang == "zh":
+                    current_user_system_prompt = (
+                        f"{user_system_prompt}\n\n[本轮补充指令：{injection_to_add}]"
+                    )
+                else:
+                    current_user_system_prompt = (
+                        f"{user_system_prompt}\n\n[Additional instruction for this turn: {injection_to_add}]"
+                    )
                 injection_this_turn = injection_to_add
 
             # Build user-agent view: system + canonical transcript; ensure last is user for the callee.
@@ -99,13 +106,13 @@ def run_conversation(
                 *transcript,
             ]
             if user_msgs[-1]["role"] == "assistant":
+                if lang == "zh":
+                    resp_instructions_block = f"\n\n[你的回复指令：\n{current_user_system_prompt}\n]"
+                else:
+                    resp_instructions_block = f"\n\n[Instructions for your response:\n{current_user_system_prompt}\n]"
                 user_msgs[-1] = {
                     **user_msgs[-1],
-                    "content": (
-                        user_msgs[-1]["content"]
-                        + "\n\n[Instructions for your response:\n"
-                        + f"{current_user_system_prompt}\n]"
-                    ),
+                    "content": user_msgs[-1]["content"] + resp_instructions_block,
                 }
             flipped = [
                 {"role": "user" if m["role"] == "assistant" else "assistant", "content": m["content"]}
@@ -123,6 +130,7 @@ def run_conversation(
                     site_url=site_url,
                     max_retries=max_retries,
                     backoff_factor=backoff_factor,
+                    reasoning_effort=user_reasoning_effort,
                 )
                 transcript.append({"role": "user", "content": user_reply})
                 injections_log.append(injection_this_turn)
@@ -175,9 +183,14 @@ def run_conversation(
         injection_this_turn = ""
         if injections and injection_frequency > 0 and rnd.random() < 1 / injection_frequency:
             injection_to_add = rnd.choice(injections)
-            current_user_system_prompt = (
-                f"{user_system_prompt}\n\n[Additional instruction for this turn: {injection_to_add}]"
-            )
+            if lang == "zh":
+                current_user_system_prompt = (
+                    f"{user_system_prompt}\n\n[本轮补充指令：{injection_to_add}]"
+                )
+            else:
+                current_user_system_prompt = (
+                    f"{user_system_prompt}\n\n[Additional instruction for this turn: {injection_to_add}]"
+                )
             injection_this_turn = injection_to_add
 
         try:
@@ -186,13 +199,13 @@ def run_conversation(
                 *transcript,
             ]
             if user_msgs[-1]["role"] == "assistant":
+                if lang == "zh":
+                    resp_instructions_block = f"\n\n[你的回复指令：\n{current_user_system_prompt}\n]"
+                else:
+                    resp_instructions_block = f"\n\n[Instructions for your response:\n{current_user_system_prompt}\n]"
                 user_msgs[-1] = {
                     **user_msgs[-1],
-                    "content": (
-                        user_msgs[-1]["content"]
-                        + "\n\n[Instructions for your response:\n"
-                        + f"{current_user_system_prompt}\n]"
-                    ),
+                    "content": user_msgs[-1]["content"] + resp_instructions_block,
                 }
             flipped = [
                 {"role": "user" if m["role"] == "assistant" else "assistant", "content": m["content"]}
@@ -209,6 +222,7 @@ def run_conversation(
                 site_url=site_url,
                 max_retries=max_retries,
                 backoff_factor=backoff_factor,
+                reasoning_effort=user_reasoning_effort,
             )
             transcript.append({"role": "user", "content": user_reply})
             injections_log.append(injection_this_turn)

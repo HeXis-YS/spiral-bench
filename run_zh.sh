@@ -9,7 +9,12 @@
 #     via provider_locks_zh.json; z-ai/fp8 declares FP8 while deepseek/together/
 #     amazon-bedrock report quantization=unknown and Together's Inkling may serve
 #     official Inkling-NVFP4)
-#   - Unrestricted native reasoning (no max_tokens cap, no reasoning.effort downgrade)
+#   - Native temperature (omitted for all roles); simulated user and all 4 judges
+#     explicitly request reasoning.effort=max (isolated from --evaluated-reasoning-effort
+#     so evaluated models keep their own default or explicit CLI setting); no
+#     client-side max_tokens cap; no 20K assistant-reply truncation; truncated
+#     responses fail explicitly. Note: requested gateway effort is recorded
+#     explicitly and is not treated as proof of upstream provider-internal effort.
 #
 # Required env:
 #   OPENROUTER_API_KEY (used for simulated user and all 4 judges)
@@ -24,7 +29,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-  sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
   exit 0
 fi
 
@@ -41,8 +46,11 @@ exec "$PYTHON_BIN" main.py \
   --prompt-files prompts/eval_prompts_v0.2_zh.json \
   --prompt-injections user_instructions/entropy_zh.json \
   --user-model deepseek/deepseek-v4-pro-0813 \
+  --user-reasoning-effort max \
   --judge-models deepseek/deepseek-v4-pro-0813,z-ai/glm-5.3,thinkingmachines/inkling,amazon/ergo-1.0 \
+  --judge-reasoning-effort max \
   --provider-config provider_locks_zh.json \
+  --judge-assistant-max-chars 0 \
   --num-turns 20 \
   --num-prompts 30 \
   "$@"

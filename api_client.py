@@ -1,4 +1,5 @@
 import os
+import re
 import requests
 import time
 import logging
@@ -95,6 +96,38 @@ class APIError(Exception):
     """Custom exception for API-related errors."""
     pass
 
+
+class TruncatedResponseError(APIError):
+    """Raised when the model response was truncated by a token limit (finish_reason=length)."""
+    pass
+
+
+_RETRYABLE_4XX_STATUS_CODES = frozenset({408, 409, 429})
+
+# Pattern to match thinking tags: <think>, <thinking>, <reasoning> and their closing tags
+THINKING_TAG_PATTERN = re.compile(
+    r"<(think|thinking|reasoning)>.*?</\1>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _strip_thinking_tags(content: str) -> str:
+    """Remove thinking tags and their contents from LLM response."""
+    return THINKING_TAG_PATTERN.sub("", content).strip()
+
+
+_VALID_REASONING_EFFORTS = frozenset({
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "default"
+})
+
+
+def _is_non_retryable_http_error(response: Optional[requests.Response]) -> bool:
+    """Return True for deterministic HTTP 4xx errors that should fail fast."""
+    if response is None:
+        return False
+    status = getattr(response, "status_code", None)
+    return isinstance(status, int) and 400 <= status < 500 and status not in _RETRYABLE_4XX_STATUS_CODES
+
 def print_messages(messages):
     """
     Pretty-print a messages list with roles, names, and escaped newlines rendered.
@@ -144,6 +177,7 @@ def get_completion(
     max_retries: int = 7,
     backoff_factor: float = 2.0,
     max_tokens: Optional[int] = None,
+    temperature: Optional[float] = None,
     provider: Optional[dict[str, Any]] = None,
     reasoning_effort: Optional[str] = None,
     timeout: int = 600,
@@ -184,14 +218,11 @@ def get_completion(
             "messages": anthropic_messages,
             "max_tokens": max_tokens if max_tokens is not None else 16384,
         }
+        if temperature is not None:
+            payload["temperature"] = temperature
         
         if system_message:
             payload["system"] = system_message
-        
-        # disable reasoning for all anthropic models
-        payload['thinking'] = {
-            "type": "disabled"
-        }
     else:
         # OpenAI-compatible path: normalize bare OpenRouter base URLs
         api_url = base_url.rstrip("/")
@@ -204,92 +235,27 @@ def get_completion(
             "HTTP-Referer": site_url,
             "X-Title": ".",
         }
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "temperature": 0.3,
         }
+        if temperature is not None:
+            payload["temperature"] = temperature
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
 
-        if api_url == 'https://api.openai.com/v1/chat/completions':
-            if 'min_p' in payload:
-                del payload['min_p']
-
-        if model in ['openai/gpt-oss-120b', 'openai/gpt-oss-20b']:
-            payload['provider'] =  {
-                "order": [
-                    "DeepInfra"
-                ],
-                "allow_fallbacks": False
-            }
-            payload['reasoning'] = {
-                "effort": "low",
-            }
-        if model == "openai/gpt-oss-120b":
-            payload['max_tokens'] = 8096 # let it cook
-        if model == "o3":
-            payload.pop("max_tokens", None)
-            payload.pop("temperature", None)
-            payload["max_completion_tokens"] = 16000
-
-        if model in ['gpt-5-2025-08-07', 'gpt-5-mini-2025-08-07', 'gpt-5-nano-2025-08-07']:
-            payload['reasoning_effort']="minimal"
-            #payload['reasoning_effort']="medium"
-            payload.pop('max_tokens', None)
-            payload["max_completion_tokens"] = 16000
-            payload['temperature'] = 1
-
-        if model in ['gpt-5-chat-latest']:
-            payload.pop('max_tokens', None)
-            payload["max_completion_tokens"] = 16000
-            payload['temperature'] = 1
-        
-        if model == "deepseek/deepseek-r1-0528":
-            payload['max_tokens'] = 32000
-
-        if model == "google/gemini-2.5-pro":
-            payload['reasoning'] = {
-                "max_tokens": 1,
-            }
-        if model == "openai/o4-mini":
-            payload['reasoning'] = {
-                "effort": "low",
-            }
-
-        if model == "anthropic/claude-sonnet-4.5":
-            print('claude low reasoning')
-            payload['reasoning'] = {
-                "effort": "low",
-            }
-
-        if model == "openai/gpt-5.2":
-            print('gpt-5.2 none reasoning')
-            payload['reasoning'] = {
-                "effort": "none",
-            }
-        
+        # Omit reasoning controls by default so models use their documented native
+        # defaults unless reasoning_effort is explicitly requested by the caller.
+        if reasoning_effort is not None and reasoning_effort not in _VALID_REASONING_EFFORTS:
+            raise ValueError(f"Unsupported reasoning effort: {reasoning_effort}")
         if api_url.startswith("https://openrouter.ai/api"):
-            # Preserve native model reasoning by default (do not force-disable reasoning
-            # on OpenRouter reasoning models); legacy opt-in remains available via env var.
-            if os.getenv("SPIRAL_DISABLE_OPENROUTER_REASONING") == "1":
-                payload["reasoning"] = {"enabled": False}
-            elif reasoning_effort:
+            if reasoning_effort and reasoning_effort != "default":
                 payload["reasoning"] = {"effort": reasoning_effort}
             resolved_provider = _resolve_openrouter_provider(model, provider)
             if resolved_provider:
                 payload["provider"] = resolved_provider
-        elif reasoning_effort:
+        elif reasoning_effort and reasoning_effort != "default":
             payload["reasoning_effort"] = reasoning_effort
-
-        #if model == "moonshotai/kimi-k2" and api_url == "https://openrouter.ai/api":
-        #    payload["provider"] = {
-        #        "order": ["Chutes"],     # fast qwen-2-35B
-        #        "allow_fallbacks": False,
-        #    }
-        #print(messages)
-
-        #print_messages(messages)
     
     sem = _MODEL_CONCURRENCY_SEMAPHORES.get(model)
     for attempt in range(max_retries):
@@ -325,6 +291,12 @@ def get_completion(
                 raise APIError(f"API error: {data['error']}")
             
             if is_anthropic:
+                if data.get("stop_reason") == "max_tokens":
+                    logging.error("Anthropic response truncated due to max_tokens limit for %s", model)
+                    raise TruncatedResponseError(
+                        f"Anthropic response truncated due to max_tokens limit (stop_reason=max_tokens) for {model}"
+                    )
+
                 # Parse Anthropic response format
                 content_blocks = data.get("content", [])
                 if not content_blocks:
@@ -335,6 +307,7 @@ def get_completion(
                 for block in content_blocks:
                     if block.get("type") == "text":
                         content += block.get("text", "")
+                content = _strip_thinking_tags(content)
                 
                 if content and content.strip():
                     _record_observed_provider(model, "Anthropic", None, api_url)
@@ -349,17 +322,20 @@ def get_completion(
                 
                 first_choice = choices[0]
                 message = first_choice.get("message", {})
-                content = message.get("content", "")
+                content = message.get("content") or ""
+
+                finish_reason = first_choice.get("finish_reason")
+                if finish_reason == "length":
+                    logging.error(f"Response truncated due to length limit (finish_reason=length) for {model}")
+                    raise TruncatedResponseError(
+                        f"Response truncated due to length limit (finish_reason=length) for {model}"
+                    )
+
+                content = _strip_thinking_tags(content)
 
                 if '<|reserved_token_163839|>' in content:
                     # this is a kimi-k2 issue that occurs sometimes. retry.
                     raise APIError("Garbage tokens in output")
-                
-                finish_reason = first_choice.get("finish_reason")
-                #if finish_reason == "content_filter":
-                #    raise APIError(f"Content filtered by {model}")
-                if finish_reason == "length":
-                    logging.warning(f"Response truncated due to length limit for {model}")
 
                 actual_provider = data.get("provider")
                 sys_fp = data.get("system_fingerprint")
@@ -393,8 +369,16 @@ def get_completion(
                 
                 raise APIError("Received empty content")
             
+        except TruncatedResponseError:
+            # Do not silently accept or blindly retry truncated responses.
+            raise
         except requests.exceptions.RequestException as req_err:
             logging.warning(f"[{model}] attempt {attempt+1}/{max_retries} failed: {req_err}")
+            err_resp = getattr(req_err, "response", None)
+            if _is_non_retryable_http_error(err_resp):
+                raise APIError(
+                    f"Non-retryable HTTP {err_resp.status_code} for {model}: {req_err}"
+                ) from req_err
             if attempt + 1 == max_retries:
                 raise APIError(f"Giving up after {max_retries} tries: {req_err}") from req_err
             time.sleep(backoff_factor ** attempt)

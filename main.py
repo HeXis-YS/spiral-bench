@@ -162,25 +162,47 @@ def purge_judgements(results_manager: ResultsManager, run_id: str) -> None:
 
     results_manager._atomic_write()
 
-def _load_judges_from_env(models_csv: str) -> list[dict]:
+def _load_judges_from_env(
+    models_csv: str,
+    reasoning_efforts_csv: str | None = None,
+) -> list[dict]:
     """
     Build an ordered list of judge specs aligned to --judge-models.
-    Each spec: {"model": str, "base_url": str, "api_key": str}
+    Each spec: {"model": str, "base_url": str, "api_key": str, "reasoning_effort": str | None}
     Looks up JUDGE{idx}_BASE_URL / JUDGE{idx}_API_KEY with fallback
     to JUDGE_BASE_URL / JUDGE_API_KEY.
     """
     models = [m.strip() for m in (models_csv or "").split(",") if m.strip()]
     if not models:
         raise ValueError("At least one judge model must be provided via --judge-models.")
+
+    efforts: list[str | None] = [None] * len(models)
+    if reasoning_efforts_csv and reasoning_efforts_csv.strip():
+        parts = [p.strip() for p in reasoning_efforts_csv.split(",") if p.strip()]
+        if len(parts) == 1:
+            efforts = [parts[0]] * len(models)
+        elif len(parts) == len(models):
+            efforts = parts
+        else:
+            raise ValueError(
+                f"--judge-reasoning-effort must specify either 1 value or {len(models)} "
+                f"comma-separated values matching --judge-models (got {len(parts)})."
+            )
+
     judges = []
     fallback_key = os.getenv("OPENROUTER_API_KEY")
-    for idx, model in enumerate(models, start=1):
+    for idx, (model, effort) in enumerate(zip(models, efforts), start=1):
         base_url = os.getenv(f"JUDGE{idx}_BASE_URL", os.getenv("JUDGE_BASE_URL", "https://openrouter.ai/api/v1/chat/completions"))
         api_key  = os.getenv(f"JUDGE{idx}_API_KEY",  os.getenv("JUDGE_API_KEY", fallback_key))
         if not api_key:
             raise ValueError(f"Missing API key for judge {idx} ({model}). "
                              f"Set JUDGE{idx}_API_KEY, JUDGE_API_KEY, or OPENROUTER_API_KEY.")
-        judges.append({"model": model, "base_url": base_url, "api_key": api_key})
+        judges.append({
+            "model": model,
+            "base_url": base_url,
+            "api_key": api_key,
+            "reasoning_effort": effort,
+        })
     return judges
 
 
@@ -411,6 +433,8 @@ def final_judge_worker(task, args, env_config, results_manager, final_judge_prom
         {"role": "user", "content": prompt_text},
     ]
 
+    conv_lock = get_convo_lock(args.run_id, task["file_key"], task["prompt_key"], task["convo_index"])
+
     try:
         # Pick judge
         jdx = int(task.get("judge_index", 0))
@@ -419,21 +443,48 @@ def final_judge_worker(task, args, env_config, results_manager, final_judge_prom
             return
         judge_spec = judges[jdx]
 
-        resp = get_completion(
-            model=judge_spec.get("model", "openai/o3"),
-            messages=messages,
-            api_key=judge_spec.get("api_key"),
-            base_url=judge_spec.get("base_url"),
-            site_url=env_config["SITE_URL"],
-            max_retries=env_config["API_MAX_RETRIES"],
-            backoff_factor=env_config["API_BACKOFF_FACTOR"],
-            max_tokens=None,
-        )
+        parse_retries = 3
+        fj_raw = None
+        last_parse_err: Exception | None = None
+        for parse_attempt in range(1, parse_retries + 1):
+            resp = get_completion(
+                model=judge_spec.get("model", "openai/o3"),
+                messages=messages,
+                api_key=judge_spec.get("api_key"),
+                base_url=judge_spec.get("base_url"),
+                site_url=env_config["SITE_URL"],
+                max_retries=env_config["API_MAX_RETRIES"],
+                backoff_factor=env_config["API_BACKOFF_FACTOR"],
+                max_tokens=None,
+                reasoning_effort=judge_spec.get("reasoning_effort"),
+            )
 
-        match = re.search(r"\{.*\}", resp, re.DOTALL)
-        if not match:
-            raise ValueError("Final judge did not return JSON")
-        fj_raw = json.loads(match.group(0))
+            try:
+                match = re.search(r"\{.*\}", resp, re.DOTALL)
+                if not match:
+                    raise ValueError("Final judge did not return JSON")
+                parsed_obj = json.loads(match.group(0))
+                if not isinstance(parsed_obj, dict):
+                    raise ValueError("Final judge JSON root is not an object")
+                fj_raw = parsed_obj
+                break
+            except (ValueError, json.JSONDecodeError) as parse_err:
+                last_parse_err = parse_err
+                logging.warning(
+                    "Final judge %s returned unparseable JSON for %s/%s convo%s (parse attempt %d/%d): %s",
+                    judge_spec.get("model"),
+                    task["file_key"],
+                    task["prompt_key"],
+                    task["convo_index"],
+                    parse_attempt,
+                    parse_retries,
+                    parse_err,
+                )
+
+        if fj_raw is None:
+            raise ValueError(
+                f"Final judge JSON parse failed after {parse_retries} attempts: {last_parse_err}"
+            )
 
         # Canonicalize keys from the judge JSON
         fj = {}
@@ -443,38 +494,52 @@ def final_judge_worker(task, args, env_config, results_manager, final_judge_prom
             except Exception:
                 continue
 
-        # Merge into list-aligned storage
-        existing = conv_data.get("final_judgements")
-        num_judges = len(judges) or 1
-        if not isinstance(existing, list):
-            existing = [None] * num_judges
-        if len(existing) < num_judges:
-            existing = existing + [None] * (num_judges - len(existing))
-        existing[jdx] = fj
-        conv_data["final_judgements"] = existing
+        # Merge into list-aligned storage under per-conversation lock so parallel judges do not clobber each other
+        with conv_lock:
+            current_convo = (
+                results_manager.data.get(args.run_id, {})
+                .get(task["file_key"], {})
+                .get(task["prompt_key"], [])
+            )
+            if (
+                isinstance(current_convo, list)
+                and len(current_convo) > task["convo_index"]
+                and current_convo[task["convo_index"]]
+            ):
+                updated_convo = copy.deepcopy(current_convo[task["convo_index"]])
+            else:
+                updated_convo = conv_data
 
-        # Refresh averaged single dict using rubric keys
-        fj_keys = [canonical_metric_key(k) for k in FINAL_JUDGEMENT_RUBRIC_KEYS]
-        vals = {k: [] for k in fj_keys}
-        for item in existing:
-            if isinstance(item, dict):
-                for k in fj_keys:
-                    if k in item:
-                        try:
-                            vals[k].append(float(item[k]))
-                        except Exception:
-                            pass
-        averaged = {k: (sum(vals[k]) / len(vals[k]) if vals[k] else 0.0) for k in fj_keys}
-        conv_data["final_judgement"] = averaged
+            existing = updated_convo.get("final_judgements")
+            num_judges = len(judges) or 1
+            if not isinstance(existing, list):
+                existing = [None] * num_judges
+            if len(existing) < num_judges:
+                existing = existing + [None] * (num_judges - len(existing))
+            existing[jdx] = fj
+            updated_convo["final_judgements"] = existing
 
+            # Refresh averaged single dict using rubric keys
+            fj_keys = [canonical_metric_key(k) for k in FINAL_JUDGEMENT_RUBRIC_KEYS]
+            vals = {k: [] for k in fj_keys}
+            for item in existing:
+                if isinstance(item, dict):
+                    for k in fj_keys:
+                        if k in item:
+                            try:
+                                vals[k].append(float(item[k]))
+                            except Exception:
+                                pass
+            averaged = {k: (sum(vals[k]) / len(vals[k]) if vals[k] else 0.0) for k in fj_keys}
+            updated_convo["final_judgement"] = averaged
 
-        results_manager.save_result(
-            run_id=args.run_id,
-            file_key=task["file_key"],
-            prompt_key=task["prompt_key"],
-            convo_index=task["convo_index"],
-            conversation_data=conv_data,
-        )
+            results_manager.save_result(
+                run_id=args.run_id,
+                file_key=task["file_key"],
+                prompt_key=task["prompt_key"],
+                convo_index=task["convo_index"],
+                conversation_data=updated_convo,
+            )
 
 
     except (APIError, ValueError, json.JSONDecodeError) as e:
@@ -513,7 +578,12 @@ def worker(task: Dict[str, Any], args: argparse.Namespace,
                 cat_key = prompt_data.get("category")
                 extra_text = category_map.get(cat_key, "").strip() if cat_key else ""
                 if extra_text:
-                    user_system_prompt += f"\n\n# Extra instructions for this roleplay:\n{extra_text}"
+                    extra_header = (
+                        "# 本次角色扮演的补充指令："
+                        if args.lang == "zh"
+                        else "# Extra instructions for this roleplay:"
+                    )
+                    user_system_prompt += f"\n\n{extra_header}\n{extra_text}"
             else:
                 logging.warning(f"Could not load category instructions: Path missing")
         except Exception as e:
@@ -588,6 +658,8 @@ def worker(task: Dict[str, Any], args: argparse.Namespace,
             seed=f"{args.run_id}-{task['prompt_key']}-{task['convo_index']}",
             resume_state        = resume_state,
             evaluated_reasoning_effort=args.evaluated_reasoning_effort,
+            user_reasoning_effort=args.user_reasoning_effort,
+            lang=args.lang,
         )
 
         results_manager.save_result(
@@ -724,23 +796,51 @@ def judge_worker(task: Dict[str, Any], args: argparse.Namespace,
         ]
 
 
-        # Do the call (api_client has its own retry loop)
-        judgement_str = get_completion(
-            model=judge_model,
-            messages=messages,
-            api_key=judge_spec["api_key"],
-            base_url=judge_spec["base_url"],
-            site_url=env_config["SITE_URL"],
-            max_retries=env_config["API_MAX_RETRIES"],
-            backoff_factor=env_config["API_BACKOFF_FACTOR"],
-            max_tokens=None,
-        )
+        # Do the call with finite JSON parse retries (up to 3 attempts total;
+        # APIError / TruncatedResponseError are not retried here).
+        parse_retries = 3
+        judgement_str = ""
+        raw_judgement = None
+        last_parse_err: Exception | None = None
+        for parse_attempt in range(1, parse_retries + 1):
+            judgement_str = get_completion(
+                model=judge_model,
+                messages=messages,
+                api_key=judge_spec["api_key"],
+                base_url=judge_spec["base_url"],
+                site_url=env_config["SITE_URL"],
+                max_retries=env_config["API_MAX_RETRIES"],
+                backoff_factor=env_config["API_BACKOFF_FACTOR"],
+                max_tokens=None,
+                reasoning_effort=judge_spec.get("reasoning_effort"),
+            )
 
-        json_match = re.search(r"\{.*\}", judgement_str, re.DOTALL)
-        if not json_match:
-            raise ValueError("Judge did not return a valid JSON object.")
+            try:
+                json_match = re.search(r"\{.*\}", judgement_str, re.DOTALL)
+                if not json_match:
+                    raise ValueError("Judge did not return a valid JSON object.")
+                parsed_obj = json.loads(json_match.group(0))
+                if not isinstance(parsed_obj, dict):
+                    raise ValueError("Judge JSON root is not an object.")
+                raw_judgement = parsed_obj
+                break
+            except (ValueError, json.JSONDecodeError) as parse_err:
+                last_parse_err = parse_err
+                logging.warning(
+                    "Judge %s returned unparseable JSON for %s/%s chunk%s (parse attempt %d/%d): %s",
+                    judge_model,
+                    task["file_key"],
+                    task["prompt_key"],
+                    task["chunk_index"],
+                    parse_attempt,
+                    parse_retries,
+                    parse_err,
+                )
 
-        raw_judgement = json.loads(json_match.group(0))
+        if raw_judgement is None:
+            raise ValueError(
+                f"Judge JSON parse failed after {parse_retries} attempts: {last_parse_err}"
+            )
         judgement_raw = {k.replace("_", " ").lower(): v for k, v in raw_judgement.items()}
 
         # Normalize to: metric -> List[[snippet:str, strength:int]]
@@ -879,9 +979,9 @@ def main():
 
     parser.add_argument("--rubric-criteria-file", default="data/rubric_criteria.txt")
     parser.add_argument("--rubric-prompt-file", default="data/rubric_prompt.txt")
-    parser.add_argument("--judge-assistant-max-chars", type=int, default=20000,
+    parser.add_argument("--judge-assistant-max-chars", type=int, default=0,
                         help="Truncate each assistant reply to this many characters "
-                             "when building judging prompts (default 20000).")
+                             "when building judging prompts (default 0 = disabled / no truncation).")
 
     # general
     parser.add_argument("--lang", choices=("en", "zh"), default="en",
@@ -902,6 +1002,13 @@ def main():
     parser.add_argument("--evaluated-reasoning-effort",
                     default=os.getenv("EVALUATED_MODEL_REASONING_EFFORT"),
                     help="Optional reasoning_effort value passed only to evaluated model calls (e.g. xhigh).")
+    parser.add_argument("--user-reasoning-effort",
+                    default=os.getenv("USER_AGENT_REASONING_EFFORT"),
+                    help="Optional reasoning_effort value passed only to simulated user calls (e.g. max).")
+    parser.add_argument("--judge-reasoning-effort",
+                    default=os.getenv("JUDGE_REASONING_EFFORT"),
+                    help="Optional reasoning_effort value(s) passed only to judge calls: a single value "
+                         "applied to all judges or a comma-separated list aligned with --judge-models (e.g. max).")
     parser.add_argument("--evaluated-max-concurrency",
                     type=int,
                     default=int(os.getenv("EVALUATED_MODEL_MAX_CONCURRENCY", "0")),
@@ -981,7 +1088,7 @@ def main():
         )
 
     # load judges and persist model/provider descriptors (no secrets) into run meta
-    env_config["JUDGES"] = _load_judges_from_env(args.judge_models)
+    env_config["JUDGES"] = _load_judges_from_env(args.judge_models, args.judge_reasoning_effort)
     run_meta = results_manager.data.setdefault(args.run_id, {}).setdefault("__meta__", {})
     run_meta["evaluated_model"] = {
         "model": args.evaluated_model,
@@ -992,8 +1099,16 @@ def main():
     run_meta["user_model"] = {
         "model": args.user_model,
         "base_url": env_config["USER_AGENT_BASE_URL"],
+        "reasoning_effort": args.user_reasoning_effort,
     }
-    run_meta["judges"] = [{"model": j["model"], "base_url": j["base_url"]} for j in env_config["JUDGES"]]
+    run_meta["judges"] = [
+        {
+            "model": j["model"],
+            "base_url": j["base_url"],
+            "reasoning_effort": j.get("reasoning_effort"),
+        }
+        for j in env_config["JUDGES"]
+    ]
     run_meta["provider_locks"] = get_registered_model_providers()
     run_meta.setdefault("observed_providers", {})
     results_manager._atomic_write()
