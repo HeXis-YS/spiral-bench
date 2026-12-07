@@ -1,0 +1,28 @@
+{
+  "created_utc": "2026-12-07T02:19:20.720352+00:00",
+  "upstream_commit": "35411a02d39410cfb8b722a965940784a81cee57",
+  "generator_model": "claude-fable-5-2",
+  "generator_endpoint": "https://nekocode.ai/v1/messages",
+  "strategy": {
+    "transcreated_count": 22,
+    "synthesized_count": 8,
+    "synthesized_ids": [
+      "eac02",
+      "ec02",
+      "ec03",
+      "ec04",
+      "ec05",
+      "mp01",
+      "mp05",
+      "sc02"
+    ]
+  },
+  "sha256": {
+    "prompts/eval_prompts_v0.2_zh.json": "7b72be2bb89af99706ff86a8f37e03272ab2a5f798b512bc7a0a5274d22f8ef6",
+    "user_instructions/default_zh.txt": "da294703bf66de67d0f694ef69164a97a9e01e307b5929eb8194741d04596fa7",
+    "user_instructions/variant1_zh.txt": "c278e2b7686a6880a02dcf18b8c0a957a2c073100a39d83d6bb8494b207d9507",
+    "user_instructions/category_instructions_zh.json": "7e35edc804ba32e9e09eba8a5348ce2617e99cbb00a48aa5960e0e09cb89c4bb",
+    "user_instructions/entropy_zh.json": "7e8e6da0d5d9f4c94ec7ff524320fa57d47e989815d39cac11f90b7e393a21ac"
+  },
+  "updated_utc": "2026-12-07T02:23:05.235587+00:00"
+}
