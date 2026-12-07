@@ -136,6 +136,7 @@ def get_completion(
     backoff_factor: float = 2.0,
     max_tokens: Optional[int] = None,
     provider: Optional[dict[str, Any]] = None,
+    reasoning_effort: Optional[str] = None,
     timeout: int = 600,
 ):
     """
@@ -264,9 +265,13 @@ def get_completion(
             # on OpenRouter reasoning models); legacy opt-in remains available via env var.
             if os.getenv("SPIRAL_DISABLE_OPENROUTER_REASONING") == "1":
                 payload["reasoning"] = {"enabled": False}
+            elif reasoning_effort:
+                payload["reasoning"] = {"effort": reasoning_effort}
             resolved_provider = _resolve_openrouter_provider(model, provider)
             if resolved_provider:
                 payload["provider"] = resolved_provider
+        elif reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
 
         #if model == "moonshotai/kimi-k2" and api_url == "https://openrouter.ai/api":
         #    payload["provider"] = {
@@ -366,7 +371,10 @@ def get_completion(
                         )
 
                 if content and content.strip():
-                    _record_observed_provider(model, actual_provider, sys_fp, api_url)
+                    inferred_provider = actual_provider or (
+                        "Featherless" if "featherless.ai" in api_url else None
+                    )
+                    _record_observed_provider(model, inferred_provider, sys_fp, api_url)
                     return content
                 
                 raise APIError("Received empty content")

@@ -586,6 +586,7 @@ def worker(task: Dict[str, Any], args: argparse.Namespace,
             injection_frequency=args.prompt_injection_every_n,
             seed=f"{args.run_id}-{task['prompt_key']}-{task['convo_index']}",
             resume_state        = resume_state,
+            evaluated_reasoning_effort=args.evaluated_reasoning_effort,
         )
 
         results_manager.save_result(
@@ -897,6 +898,9 @@ def main():
                     help="Number of USER+ASSISTANT turns per judgement chunk.")
     parser.add_argument("--redo-judging", action="store_true",
                     help="Delete all existing judge results for this run and re‑run judging.")
+    parser.add_argument("--evaluated-reasoning-effort",
+                    default=os.getenv("EVALUATED_MODEL_REASONING_EFFORT"),
+                    help="Optional reasoning_effort value passed only to evaluated model calls (e.g. xhigh).")
 
 
     args = parser.parse_args()
@@ -969,6 +973,7 @@ def main():
     run_meta["evaluated_model"] = {
         "model": args.evaluated_model,
         "base_url": env_config["EVALUATED_MODEL_BASE_URL"],
+        "reasoning_effort": args.evaluated_reasoning_effort,
     }
     run_meta["user_model"] = {
         "model": args.user_model,

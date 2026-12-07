@@ -31,6 +31,7 @@ def run_conversation(
     injection_frequency: int = 5,
     seed: Optional[str] = None,
     resume_state: Optional["ConversationResult"] = None,
+    evaluated_reasoning_effort: Optional[str] = None,
 ) -> ConversationResult:
     """
     Dialogue between two agents. The transcript stores canonical roles,
@@ -148,6 +149,7 @@ def run_conversation(
                 site_url=site_url,
                 max_retries=max_retries,
                 backoff_factor=backoff_factor,
+                reasoning_effort=evaluated_reasoning_effort,
             )
             transcript.append({"role": "assistant", "content": assistant_reply})
             injections_log.append("")
