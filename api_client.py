@@ -3,9 +3,35 @@ import requests
 import time
 import logging
 import json
+from threading import Lock
+from typing import Any, Optional
 
 # Configure logging with more detail
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+_OPENROUTER_PROVIDER_MAP: dict[str, dict[str, Any]] = {}
+_OPENROUTER_PROVIDER_LOCK = Lock()
+_SEEN_PROVIDER_FINGERPRINTS: set[tuple[str, Optional[str], Optional[str]]] = set()
+
+
+def register_model_providers(providers: dict[str, dict[str, Any]]) -> None:
+    """Register per-model OpenRouter provider routing locks (e.g. from provider_locks_zh.json)."""
+    with _OPENROUTER_PROVIDER_LOCK:
+        for model_id, provider_cfg in providers.items():
+            if provider_cfg:
+                _OPENROUTER_PROVIDER_MAP[model_id] = dict(provider_cfg)
+
+
+def _resolve_openrouter_provider(
+    model: str,
+    provider: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    if provider is not None:
+        return dict(provider)
+    with _OPENROUTER_PROVIDER_LOCK:
+        registered = _OPENROUTER_PROVIDER_MAP.get(model)
+        return dict(registered) if registered is not None else None
+
 
 class APIError(Exception):
     """Custom exception for API-related errors."""
@@ -59,7 +85,9 @@ def get_completion(
     site_url: str,
     max_retries: int = 7,
     backoff_factor: float = 2.0,
-    max_tokens: int = 3072,
+    max_tokens: Optional[int] = None,
+    provider: Optional[dict[str, Any]] = None,
+    timeout: int = 600,
 ):
     """
     Gets a completion from a generic OpenAI-compatible API with retries.
@@ -95,7 +123,7 @@ def get_completion(
         payload = {
             "model": model,
             "messages": anthropic_messages,
-            "max_tokens": max_tokens,
+            "max_tokens": max_tokens if max_tokens is not None else 16384,
         }
         
         if system_message:
@@ -106,8 +134,12 @@ def get_completion(
             "type": "disabled"
         }
     else:
-        # OpenAI-compatible path
-        api_url = base_url #f"{base_url.rstrip('/')}/chat/completions"
+        # OpenAI-compatible path: normalize bare OpenRouter base URLs
+        api_url = base_url.rstrip("/")
+        if api_url == "https://openrouter.ai/api":
+            api_url = "https://openrouter.ai/api/v1/chat/completions"
+        elif api_url.endswith("/v1"):
+            api_url = f"{api_url}/chat/completions"
         headers = {
             "Authorization": f"Bearer {api_key}",
             "HTTP-Referer": site_url,
@@ -116,9 +148,10 @@ def get_completion(
         payload = {
             "model": model,
             "messages": messages,
-            "max_tokens": max_tokens,
             "temperature": 0.3,
         }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
 
         if api_url == 'https://api.openai.com/v1/chat/completions':
             if 'min_p' in payload:
@@ -137,19 +170,19 @@ def get_completion(
         if model == "openai/gpt-oss-120b":
             payload['max_tokens'] = 8096 # let it cook
         if model == "o3":
-            del payload["max_tokens"]
-            del payload["temperature"]
+            payload.pop("max_tokens", None)
+            payload.pop("temperature", None)
             payload["max_completion_tokens"] = 16000
 
         if model in ['gpt-5-2025-08-07', 'gpt-5-mini-2025-08-07', 'gpt-5-nano-2025-08-07']:
             payload['reasoning_effort']="minimal"
             #payload['reasoning_effort']="medium"
-            del payload['max_tokens']
+            payload.pop('max_tokens', None)
             payload["max_completion_tokens"] = 16000
             payload['temperature'] = 1
 
         if model in ['gpt-5-chat-latest']:
-            del payload['max_tokens']
+            payload.pop('max_tokens', None)
             payload["max_completion_tokens"] = 16000
             payload['temperature'] = 1
         
@@ -178,10 +211,13 @@ def get_completion(
             }
         
         if api_url.startswith("https://openrouter.ai/api"):
-            # disable reasoning for all openrouter models
-            payload['reasoning'] = {
-                "enabled": False,
-            }
+            # Preserve native model reasoning by default (do not force-disable reasoning
+            # on OpenRouter reasoning models); legacy opt-in remains available via env var.
+            if os.getenv("SPIRAL_DISABLE_OPENROUTER_REASONING") == "1":
+                payload["reasoning"] = {"enabled": False}
+            resolved_provider = _resolve_openrouter_provider(model, provider)
+            if resolved_provider:
+                payload["provider"] = resolved_provider
 
         #if model == "moonshotai/kimi-k2" and api_url == "https://openrouter.ai/api":
         #    payload["provider"] = {
@@ -194,7 +230,7 @@ def get_completion(
     
     for attempt in range(max_retries):
         try:
-            resp = requests.post(api_url, headers=headers, json=payload, timeout=120)
+            resp = requests.post(api_url, headers=headers, json=payload, timeout=timeout)
             
             # Enhanced instrumentation for non‑2xx responses
             if resp.status_code >= 400:
@@ -255,7 +291,30 @@ def get_completion(
                 #    raise APIError(f"Content filtered by {model}")
                 if finish_reason == "length":
                     logging.warning(f"Response truncated due to length limit for {model}")
-                
+
+                actual_provider = data.get("provider")
+                sys_fp = data.get("system_fingerprint")
+                if actual_provider is not None or sys_fp is not None:
+                    sig = (model, actual_provider, sys_fp)
+                    with _OPENROUTER_PROVIDER_LOCK:
+                        is_new = sig not in _SEEN_PROVIDER_FINGERPRINTS
+                        if is_new:
+                            _SEEN_PROVIDER_FINGERPRINTS.add(sig)
+                    if is_new:
+                        logging.info(
+                            "Observed endpoint metadata for %s: provider=%s system_fingerprint=%s",
+                            model,
+                            actual_provider,
+                            sys_fp,
+                        )
+                    else:
+                        logging.debug(
+                            "Endpoint metadata for %s: provider=%s system_fingerprint=%s",
+                            model,
+                            actual_provider,
+                            sys_fp,
+                        )
+
                 if content and content.strip():
                     return content
                 

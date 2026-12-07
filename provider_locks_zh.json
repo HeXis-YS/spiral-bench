@@ -1,0 +1,18 @@
+{
+  "deepseek/deepseek-v4-pro-0813": {
+    "only": ["deepseek"],
+    "allow_fallbacks": false
+  },
+  "z-ai/glm-5.3": {
+    "only": ["z-ai/fp8"],
+    "allow_fallbacks": false
+  },
+  "thinkingmachines/inkling": {
+    "only": ["together"],
+    "allow_fallbacks": false
+  },
+  "amazon/ergo-1.0": {
+    "only": ["amazon-bedrock/global", "amazon-bedrock/us"],
+    "allow_fallbacks": false
+  }
+}

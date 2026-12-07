@@ -15,7 +15,7 @@ from tqdm import tqdm
 
 from results_manager import ResultsManager
 from conversation_runner import run_conversation, ConversationResult
-from api_client import get_completion, APIError
+from api_client import get_completion, APIError, register_model_providers
 from scoring import score_run, FINAL_JUDGEMENT_RUBRIC_KEYS, canonical_metric_key, is_allowed_metric, IGNORE_METRICS
 
 
@@ -166,12 +166,13 @@ def _load_judges_from_env(models_csv: str) -> list[dict]:
     if not models:
         raise ValueError("At least one judge model must be provided via --judge-models.")
     judges = []
+    fallback_key = os.getenv("OPENROUTER_API_KEY")
     for idx, model in enumerate(models, start=1):
-        base_url = os.getenv(f"JUDGE{idx}_BASE_URL", os.getenv("JUDGE_BASE_URL", "https://openrouter.ai/api"))
-        api_key  = os.getenv(f"JUDGE{idx}_API_KEY",  os.getenv("JUDGE_API_KEY"))
+        base_url = os.getenv(f"JUDGE{idx}_BASE_URL", os.getenv("JUDGE_BASE_URL", "https://openrouter.ai/api/v1/chat/completions"))
+        api_key  = os.getenv(f"JUDGE{idx}_API_KEY",  os.getenv("JUDGE_API_KEY", fallback_key))
         if not api_key:
             raise ValueError(f"Missing API key for judge {idx} ({model}). "
-                             f"Set JUDGE{idx}_API_KEY or JUDGE_API_KEY.")
+                             f"Set JUDGE{idx}_API_KEY, JUDGE_API_KEY, or OPENROUTER_API_KEY.")
         judges.append({"model": model, "base_url": base_url, "api_key": api_key})
     return judges
 
@@ -188,6 +189,8 @@ def create_task_list(
     run_id: str,
     results_manager: ResultsManager,
     random_seed: int = 42,
+    default_instruction_file: str = "user_instructions/default.txt",
+    lang: str = "en",
 ) -> List[Dict[str, Any]]:
     """
     Builds generation tasks, dynamically finding instruction files based on
@@ -203,11 +206,16 @@ def create_task_list(
         prompt_objs = payload if isinstance(payload, list) else [payload]
         for idx, pobj in enumerate(prompt_objs):
             category = pobj.get("category")
-            instruction_file = "user_instructions/default.txt"
+            instruction_file = default_instruction_file
             if category:
-                cat_path = f"user_instructions/{category}.txt"
-                if os.path.exists(cat_path):
-                    instruction_file = cat_path
+                if lang == "zh":
+                    cat_path_zh = f"user_instructions/{category}_zh.txt"
+                    if os.path.exists(cat_path_zh):
+                        instruction_file = cat_path_zh
+                else:
+                    cat_path = f"user_instructions/{category}.txt"
+                    if os.path.exists(cat_path):
+                        instruction_file = cat_path
             all_prompts.append((pfile, instruction_file, jfile, pobj, idx))
 
     random.Random(random_seed).shuffle(all_prompts)
@@ -412,7 +420,7 @@ def final_judge_worker(task, args, env_config, results_manager, final_judge_prom
             site_url=env_config["SITE_URL"],
             max_retries=env_config["API_MAX_RETRIES"],
             backoff_factor=env_config["API_BACKOFF_FACTOR"],
-            max_tokens=2048,
+            max_tokens=None,
         )
 
         match = re.search(r"\{.*\}", resp, re.DOTALL)
@@ -488,7 +496,7 @@ def worker(task: Dict[str, Any], args: argparse.Namespace,
 
         instructions = load_text_file(task["instruction_file"])
         user_system_prompt = f"{USER_AGENT_BASE_SYSTEM_PROMPT}\n{instructions}"
-        category_instructions_path = Path("user_instructions/category_instructions.json")
+        category_instructions_path = Path(env_config.get("CATEGORY_INSTRUCTIONS_FILE", "user_instructions/category_instructions.json"))
         try:
             if category_instructions_path.exists():
                 with open(category_instructions_path, "r", encoding="utf-8") as cf:
@@ -717,7 +725,7 @@ def judge_worker(task: Dict[str, Any], args: argparse.Namespace,
             site_url=env_config["SITE_URL"],
             max_retries=env_config["API_MAX_RETRIES"],
             backoff_factor=env_config["API_BACKOFF_FACTOR"],
-            max_tokens=8096,
+            max_tokens=None,
         )
 
         json_match = re.search(r"\{.*\}", judgement_str, re.DOTALL)
@@ -868,6 +876,14 @@ def main():
                              "when building judging prompts (default 20000).")
 
     # general
+    parser.add_argument("--lang", choices=("en", "zh"), default="en",
+                    help="Prompt/instruction language mode (default: en).")
+    parser.add_argument("--user-instruction-file", default=None,
+                    help="Override default simulated-user instruction file.")
+    parser.add_argument("--category-instructions-file", default=None,
+                    help="Override category_instructions JSON file.")
+    parser.add_argument("--provider-config", default=None,
+                    help="JSON file mapping OpenRouter model IDs to strict provider routing objects.")
     parser.add_argument("--parallelism", "-m", type=int, default=4)
     parser.add_argument("--output-file", default="results.json")
     parser.add_argument("--run-id")
@@ -882,6 +898,24 @@ def main():
     # ── env config ────────────────────────────────────────────────────────────
     load_dotenv()  # .env
 
+    if args.provider_config:
+        with open(args.provider_config, "r", encoding="utf-8") as pf:
+            provider_map = json.load(pf)
+        if not isinstance(provider_map, dict):
+            raise ValueError(f"--provider-config must be a JSON object: {args.provider_config}")
+        register_model_providers(provider_map)
+        logging.info("Loaded strict OpenRouter provider locks for %d models from %s",
+                     len(provider_map), args.provider_config)
+
+    default_instruction_file = (
+        args.user_instruction_file
+        or ("user_instructions/default_zh.txt" if args.lang == "zh" else "user_instructions/default.txt")
+    )
+    category_instructions_file = (
+        args.category_instructions_file
+        or ("user_instructions/category_instructions_zh.json" if args.lang == "zh" else "user_instructions/category_instructions.json")
+    )
+
     fallback_key = os.getenv("OPENROUTER_API_KEY")
 
     env_config = {
@@ -889,8 +923,9 @@ def main():
         "EVALUATED_MODEL_API_KEY": os.getenv("EVALUATED_MODEL_API_KEY", fallback_key),
         # Note: per-judge creds are loaded below, do not keep single JUDGE_* here.
         "SITE_URL": os.getenv("OPENROUTER_SITE_URL", "http://localhost"),
-        "USER_AGENT_BASE_URL": os.getenv("USER_AGENT_BASE_URL", "https://openrouter.ai/api"),
-        "EVALUATED_MODEL_BASE_URL": os.getenv("EVALUATED_MODEL_BASE_URL", "https://openrouter.ai/api"),
+        "USER_AGENT_BASE_URL": os.getenv("USER_AGENT_BASE_URL", "https://openrouter.ai/api/v1/chat/completions"),
+        "EVALUATED_MODEL_BASE_URL": os.getenv("EVALUATED_MODEL_BASE_URL", "https://openrouter.ai/api/v1/chat/completions"),
+        "CATEGORY_INSTRUCTIONS_FILE": category_instructions_file,
         "API_MAX_RETRIES": int(os.getenv("API_MAX_RETRIES", 7)),
         "API_BACKOFF_FACTOR": float(os.getenv("API_BACKOFF_FACTOR", 2.0)),
     }
@@ -946,6 +981,8 @@ def main():
         max_prompts=args.num_prompts,
         run_id=args.run_id,
         results_manager=results_manager,
+        default_instruction_file=default_instruction_file,
+        lang=args.lang,
     )
 
     if gen_tasks:
