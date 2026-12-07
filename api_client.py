@@ -3,7 +3,7 @@ import requests
 import time
 import logging
 import json
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from typing import Any, Optional
 
 # Configure logging with more detail
@@ -13,6 +13,15 @@ _OPENROUTER_PROVIDER_MAP: dict[str, dict[str, Any]] = {}
 _OPENROUTER_PROVIDER_LOCK = Lock()
 _SEEN_PROVIDER_FINGERPRINTS: set[tuple[str, Optional[str], Optional[str]]] = set()
 _OBSERVED_PROVIDER_STATS: dict[str, dict[str, Any]] = {}
+_MODEL_CONCURRENCY_SEMAPHORES: dict[str, BoundedSemaphore] = {}
+
+
+def set_model_max_concurrency(model: str, limit: int) -> None:
+    """Cap concurrent in-flight HTTP requests for a specific model (queued via semaphore)."""
+    if limit <= 0:
+        return
+    with _OPENROUTER_PROVIDER_LOCK:
+        _MODEL_CONCURRENCY_SEMAPHORES[model] = BoundedSemaphore(limit)
 
 
 def register_model_providers(providers: dict[str, dict[str, Any]]) -> None:
@@ -282,9 +291,14 @@ def get_completion(
 
         #print_messages(messages)
     
+    sem = _MODEL_CONCURRENCY_SEMAPHORES.get(model)
     for attempt in range(max_retries):
         try:
-            resp = requests.post(api_url, headers=headers, json=payload, timeout=timeout)
+            if sem is not None:
+                with sem:
+                    resp = requests.post(api_url, headers=headers, json=payload, timeout=timeout)
+            else:
+                resp = requests.post(api_url, headers=headers, json=payload, timeout=timeout)
             
             # Enhanced instrumentation for non‑2xx responses
             if resp.status_code >= 400:

@@ -21,6 +21,7 @@ from api_client import (
     register_model_providers,
     get_registered_model_providers,
     consume_observed_provider_stats,
+    set_model_max_concurrency,
 )
 from scoring import score_run, FINAL_JUDGEMENT_RUBRIC_KEYS, canonical_metric_key, is_allowed_metric, IGNORE_METRICS
 
@@ -901,6 +902,10 @@ def main():
     parser.add_argument("--evaluated-reasoning-effort",
                     default=os.getenv("EVALUATED_MODEL_REASONING_EFFORT"),
                     help="Optional reasoning_effort value passed only to evaluated model calls (e.g. xhigh).")
+    parser.add_argument("--evaluated-max-concurrency",
+                    type=int,
+                    default=int(os.getenv("EVALUATED_MODEL_MAX_CONCURRENCY", "0")),
+                    help="Optional max in-flight HTTP requests for the evaluated model (0 = unlimited).")
 
 
     args = parser.parse_args()
@@ -967,6 +972,14 @@ def main():
 
     _migrate_run_meta(results_manager, args.run_id)
 
+    if args.evaluated_max_concurrency and args.evaluated_max_concurrency > 0:
+        set_model_max_concurrency(args.evaluated_model, args.evaluated_max_concurrency)
+        logging.info(
+            "Queued evaluated model %s to max %d concurrent in-flight HTTP requests",
+            args.evaluated_model,
+            args.evaluated_max_concurrency,
+        )
+
     # load judges and persist model/provider descriptors (no secrets) into run meta
     env_config["JUDGES"] = _load_judges_from_env(args.judge_models)
     run_meta = results_manager.data.setdefault(args.run_id, {}).setdefault("__meta__", {})
@@ -974,6 +987,7 @@ def main():
         "model": args.evaluated_model,
         "base_url": env_config["EVALUATED_MODEL_BASE_URL"],
         "reasoning_effort": args.evaluated_reasoning_effort,
+        "max_concurrency": args.evaluated_max_concurrency or None,
     }
     run_meta["user_model"] = {
         "model": args.user_model,
